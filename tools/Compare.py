@@ -1,52 +1,85 @@
-import matplotlib.pyplot as plt
 import numpy as np
 import sys
 import os
 import math
+import struct
 
-def search_file(path,keyword):
+def search_file(path, keyword):
     abs_path = ""
-    for cur_path,dirs,files in os.walk(path):
-        for file_name in files: #xx.mp4
+    for cur_path, dirs, files in os.walk(path):
+        for file_name in files:
             if keyword in file_name:
-                abs_path = os.path.join(cur_path,file_name)
-                return abs_path
+                return os.path.join(cur_path, file_name)
     return abs_path
 
-path = sys.argv[1]
-name = sys.argv[2]
-path2 = sys.argv[3]
-name2 = sys.argv[4]
+def load_bmp32(path):
+    with open(path, "rb") as f:
+        header = f.read(54)
+        if len(header) < 54 or header[:2] != b"BM":
+            raise ValueError("Not a BMP: " + path)
+        data_offset = struct.unpack_from("<I", header, 10)[0]
+        width = struct.unpack_from("<i", header, 18)[0]
+        height = struct.unpack_from("<i", header, 22)[0]
+        bpp = struct.unpack_from("<H", header, 28)[0]
+        if bpp != 32:
+            raise ValueError(f"Unsupported bpp {bpp} in {path}")
+        top_down = height < 0
+        height = abs(height)
+        f.seek(data_offset)
+        data = f.read(width * height * 4)
+        if len(data) != width * height * 4:
+            raise ValueError("Unexpected data size in " + path)
+        arr = np.frombuffer(data, dtype=np.uint8).reshape((height, width, 4))
+        if not top_down:
+            arr = arr[::-1, :, :]  # bottom-up to top-down
+        # BGRA -> RGB float32
+        rgb = arr[..., :3][:, :, ::-1].astype(np.float32)
+        return rgb
 
-image1 = plt.imread(search_file(path, name), 0)
-image2 = plt.imread(search_file(path2, name2), 0)
-image3 = np.zeros((image1.shape[0],image1.shape[1],1), dtype=float)
-image4 = np.zeros((image1.shape[0],image1.shape[1],1), dtype=float)
-image5 = np.zeros((image1.shape[0],image1.shape[1],1), dtype=float)
+def load_image(path):
+    if path.lower().endswith(".bmp"):
+        return load_bmp32(path)
+    # fallback to PIL if available
+    try:
+        from PIL import Image
+        img = Image.open(path).convert("RGB")
+        return np.array(img, dtype=np.float32)
+    except Exception as e:
+        print("[Compare] PIL load failed:", e)
+    raise RuntimeError("Cannot load image: " + path)
 
-mseall = 0.0
-msecnt = 0
-for i in range(image1.shape[0]):
-    for j in range(image1.shape[1]):
-        i0 = (image1[i,j,0]*0.299+image1[i,j,1]*0.587+image1[i,j,2]*0.114)/255.0
-        i1 = (image2[i,j,0]*0.299+image2[i,j,1]*0.587+image2[i,j,2]*0.114)/255.0
-        imgmse = (i0 - i1) * (i0 - i1)
-        image1[i,j,0] = image1[i,j,1] = image1[i,j,2] = i0 * 255
-        image2[i,j,0] = image2[i,j,1] = image2[i,j,2] = i1 * 255
-        image3[i,j,0] = imgmse
-        mseall = mseall + imgmse
-        msecnt = msecnt + 1
+def main():
+    path = sys.argv[1]
+    name = sys.argv[2]
+    path2 = sys.argv[3]
+    name2 = sys.argv[4]
 
-mseavg = mseall / msecnt
-mseavg = math.sqrt(mseavg)
-print(mseavg * 100)
-# fig = plt.figure()
-# fig.add_subplot(221).imshow(image1)
-# plt.axis('off')
-# fig.add_subplot(222).imshow(image2)
-# plt.axis('off')
-# a = fig.add_subplot(223).imshow(image3,cmap = 'viridis',vmin=0.0, vmax=0.1)
-# plt.axis('off')
-# plt.title('RMSEx100: ' + str(mseavg * 100))
-# fig.colorbar(a)
-# plt.show()
+    print(f"[Compare] Search1 path={path} keyword={name}")
+    full1 = search_file(path, name)
+    print(f"[Compare] Found1: {full1}")
+    print(f"[Compare] Search2 path={path2} keyword={name2}")
+    full2 = search_file(path2, name2)
+    print(f"[Compare] Found2: {full2}")
+
+    if full1 == "" or full2 == "":
+        print("[Compare] File not found")
+        sys.exit(2)
+
+    image1 = load_image(full1)
+    image2 = load_image(full2)
+    print(f"[Compare] image1 shape={image1.shape}, image2 shape={image2.shape}")
+
+    if image1.shape != image2.shape:
+        print("[Compare] Shape mismatch")
+        sys.exit(3)
+
+    gray1 = (image1[...,0]*0.299 + image1[...,1]*0.587 + image1[...,2]*0.114) / 255.0
+    gray2 = (image2[...,0]*0.299 + image2[...,1]*0.587 + image2[...,2]*0.114) / 255.0
+
+    diff = gray1 - gray2
+    mse = np.mean(diff*diff)
+    mseavg = math.sqrt(mse)
+    print(mseavg * 100)
+
+if __name__ == "__main__":
+    main()
