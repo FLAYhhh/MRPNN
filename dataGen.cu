@@ -5,6 +5,8 @@
 #include <chrono>
 #include <random>
 #include <iomanip>
+#include <cstdlib>
+#include <sstream>
 #include <curand_kernel.h>
 
 #include "renderResources.cuh"
@@ -754,6 +756,153 @@ static void RenderMRPNNValidationGPU(int2 size, float3 ori, float3 up, float3 ri
     cudaFree(d_from_features);
 }
 
+// Local PT radiance estimator (mirrors GetSample in render.cuh but uses local RNG helpers).
+__device__ float3 GetSampleLocal(curandState* seed, float3 ori, float3 dir, float3 lightDir,
+    float3 lightColor, float alpha, int multiScatter, float g, int sampleNum, float3 scatterrate)
+{
+    float3 res = { 0.0f, 0.0f, 0.0f };
+    for (int i = 0; i < sampleNum; i++)
+    {
+        float3 samplePosition = ori;
+        float3 rayDirection = SampleHenyeyGreenstein(RandLocal(seed), RandLocal(seed), dir, g);
+        float3 current_scatter_rate = { 1.0f, 1.0f, 1.0f };
+
+        for (int scatter_num = 0; scatter_num < multiScatter; scatter_num++)
+        {
+            float3 nextPos, nextDir;
+            float dis = RayBoxDistance(samplePosition, rayDirection);
+            bool in_volume = DeterminateNextVertexLocal(seed, alpha, g, samplePosition, rayDirection, dis, &nextPos, &nextDir);
+            if (!in_volume)
+            {
+                res = res + SkyBox(rayDirection) * current_scatter_rate;
+                break;
+            }
+
+            samplePosition = nextPos;
+            current_scatter_rate = current_scatter_rate * scatterrate * 1.001f;
+
+            dis = RayBoxDistance(samplePosition, lightDir);
+            float light_phase = HenyeyGreenstein(dot(rayDirection, lightDir), g);
+            res = res + lightColor * current_scatter_rate * (TrLocal(seed, samplePosition, lightDir, dis, alpha) * light_phase);
+
+            rayDirection = nextDir;
+        }
+    }
+    return res / sampleNum;
+}
+
+__global__ void RenderPTSamplesKernel(const MRPSample* samples, int count, float3 lightColor, float3 scatterrate,
+    int multiScatter, int sampleNum, float3* output)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count)
+        return;
+
+    MRPSample s = samples[idx];
+    if (!s.active)
+    {
+        output[idx] = SkyBox(normalize(s.ViewDir));
+        return;
+    }
+
+    curandState seed;
+    InitRandLocal(&seed);
+    output[idx] = GetSampleLocal(&seed, s.Position, s.ViewDir, s.LightDir, lightColor, s.Alpha, multiScatter, s.g, sampleNum, scatterrate);
+}
+
+static void RenderPTSamplesGPU(const vector<MRPSample>& samples, float3 lightColor, float3 scatterrate, int multiScatter, int sampleNum, vector<float3>& out, int rand_seed = -1)
+{
+    int count = (int)samples.size();
+    out.clear();
+    if (count == 0)
+        return;
+
+    if (rand_seed < 0)
+        rand_seed = (int)std::chrono::system_clock::now().time_since_epoch().count();
+    cudaMemcpyToSymbol(randNum, &rand_seed, sizeof(int), 0, cudaMemcpyHostToDevice);
+
+    MRPSample* d_samples = nullptr;
+    float3* d_out = nullptr;
+    cudaMalloc(&d_samples, sizeof(MRPSample) * count);
+    cudaMalloc(&d_out, sizeof(float3) * count);
+    cudaMemcpy(d_samples, samples.data(), sizeof(MRPSample) * count, cudaMemcpyHostToDevice);
+
+    int block = 128;
+    int grid = (count + block - 1) / block;
+    RenderPTSamplesKernel<<<grid, block>>>(d_samples, count, lightColor, scatterrate, multiScatter, sampleNum, d_out);
+    cudaDeviceSynchronize();
+
+    out.resize(count);
+    cudaMemcpy(out.data(), d_out, sizeof(float3) * count, cudaMemcpyDeviceToHost);
+
+    cudaFree(d_samples);
+    cudaFree(d_out);
+}
+
+__global__ void RenderMRPNNDirectKernel(const MRPSample* samples, int count, float3 lightColor, float3 scatterrate, unsigned int seed, float3* output)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count)
+        return;
+
+    MRPSample s = samples[idx];
+    if (!s.active)
+    {
+        output[idx] = SkyBox(normalize(s.ViewDir));
+        return;
+    }
+
+    curandState rng;
+    curand_init(seed, idx, 0, &rng);
+
+    float3 viewDir = normalize(s.ViewDir);
+    float3 lightDir = normalize(s.LightDir);
+    float3x3 mainBasis = GetMatrixFromNormal_MRPNN(&rng, viewDir);
+    float3x3 lightBasis = GetMatrixFromNormal_MRPNN(&rng, lightDir);
+
+    float3 XMain = mainBasis.x;
+    float3 YMain = mainBasis.y;
+    float3 ZMain = mainBasis.z;
+    float3 LXMain = lightBasis.x;
+    float3 LYMain = lightBasis.y;
+    float3 LZMain = lightBasis.z;
+
+    float3 scatter_input = scatterrate / 1.001f;
+    float3 pred = RadiancePredict(&rng, true, s.Position, lightDir, XMain, YMain, ZMain, LXMain, LYMain, LZMain, s.Alpha, s.g, scatter_input);
+
+    float dis = RayBoxDistance(s.Position, LXMain);
+    float phase = HenyeyGreenstein(dot(XMain, LXMain), s.g);
+    float tr = TrLocal(&rng, s.Position, LXMain, dis, s.Alpha);
+    pred = pred + tr * phase;
+
+    output[idx] = pred * lightColor * scatterrate;
+}
+
+static void RenderMRPNNDirectGPU(const vector<MRPSample>& samples, float3 lightColor, float3 scatterrate, vector<float3>& out, unsigned int seed = 0)
+{
+    int count = (int)samples.size();
+    out.clear();
+    if (count == 0)
+        return;
+
+    MRPSample* d_samples = nullptr;
+    float3* d_out = nullptr;
+    cudaMalloc(&d_samples, sizeof(MRPSample) * count);
+    cudaMalloc(&d_out, sizeof(float3) * count);
+    cudaMemcpy(d_samples, samples.data(), sizeof(MRPSample) * count, cudaMemcpyHostToDevice);
+
+    int block = 128;
+    int grid = (count + block - 1) / block;
+    RenderMRPNNDirectKernel<<<grid, block>>>(d_samples, count, lightColor, scatterrate, seed, d_out);
+    cudaDeviceSynchronize();
+
+    out.resize(count);
+    cudaMemcpy(out.data(), d_out, sizeof(float3) * count, cudaMemcpyDeviceToHost);
+
+    cudaFree(d_samples);
+    cudaFree(d_out);
+}
+
 // CPU-side single-scatter sample along a ray (mirrors GetSamplePoint logic).
 static bool GetSamplePointCPU(VolumeRender& volume, float3 ori, float3 dir, float alpha, float g, float3* outPos)
 {
@@ -865,6 +1014,230 @@ static void WriteMRPNNDatasetCsv(std::ofstream& outfile, const vector<MRPNNInput
     }
 }
 
+static void WriteMRPNNDatasetCsvWithRaw(std::ofstream& outfile, const vector<MRPNNInputRecord>& inputs, const vector<float3>& radiances, const std::string& volumeName)
+{
+    int count = (int)inputs.size();
+    for (int i = 0; i < count; i++)
+    {
+        const MRPNNInputRecord& in = inputs[i];
+        for (int j = 0; j < kMrpnnPC; j++)
+            outfile << setiosflags(ios::fixed) << in.X_Val[j] << ",";
+        for (int j = 0; j < kMrpnnPC; j++)
+            outfile << setiosflags(ios::fixed) << in.X_Val_Sub[j] << ",";
+        for (int j = 0; j < kMrpnnPC; j++)
+            outfile << setiosflags(ios::fixed) << in.X_Val_Hg[j] << ",";
+        outfile << setiosflags(ios::fixed) << in.g << ",";
+        outfile << setiosflags(ios::fixed) << in.gamma << ",";
+        outfile << setiosflags(ios::fixed) << in.scatter[0] << ",";
+        outfile << setiosflags(ios::fixed) << in.scatter[1] << ",";
+        outfile << setiosflags(ios::fixed) << in.scatter[2] << ",";
+        outfile << setiosflags(ios::fixed) << radiances[i].x << ",";
+        outfile << setiosflags(ios::fixed) << radiances[i].y << ",";
+        outfile << setiosflags(ios::fixed) << radiances[i].z << ",";
+        outfile << volumeName << ",";
+        outfile << setiosflags(ios::fixed) << in.pos.x << ",";
+        outfile << setiosflags(ios::fixed) << in.pos.y << ",";
+        outfile << setiosflags(ios::fixed) << in.pos.z << ",";
+        outfile << setiosflags(ios::fixed) << in.viewDir.x << ",";
+        outfile << setiosflags(ios::fixed) << in.viewDir.y << ",";
+        outfile << setiosflags(ios::fixed) << in.viewDir.z << ",";
+        outfile << setiosflags(ios::fixed) << in.lightDir.x << ",";
+        outfile << setiosflags(ios::fixed) << in.lightDir.y << ",";
+        outfile << setiosflags(ios::fixed) << in.lightDir.z << ",";
+        outfile << setiosflags(ios::fixed) << in.alpha << std::endl;
+    }
+}
+
+static std::string TrimString(const std::string& s)
+{
+    size_t start = s.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos)
+        return "";
+    size_t end = s.find_last_not_of(" \t\r\n");
+    return s.substr(start, end - start + 1);
+}
+
+static bool ParseCsvLine(const std::string& line, std::vector<std::string>& fields)
+{
+    fields.clear();
+    std::string token;
+    std::stringstream ss(line);
+    while (std::getline(ss, token, ','))
+        fields.push_back(TrimString(token));
+    return !fields.empty();
+}
+
+static bool ParseFloatField(const std::string& s, float& out)
+{
+    char* end = nullptr;
+    out = strtof(s.c_str(), &end);
+    return end != s.c_str();
+}
+
+static int ValidateMRPNNTrainRow(const std::string& csvPath, int rowIndex, const std::string& volumeRoot)
+{
+    if (rowIndex < 0)
+    {
+        printf("Invalid row index: %d\n", rowIndex);
+        return 1;
+    }
+
+    std::ifstream infile(csvPath);
+    if (!infile.is_open())
+    {
+        printf("Failed to open CSV: %s\n", csvPath.c_str());
+        return 1;
+    }
+
+    std::string line;
+    int current = -1;
+    std::vector<std::string> fields;
+    bool found = false;
+
+    while (std::getline(infile, line))
+    {
+        if (line.empty() || line[0] == '#')
+            continue;
+        current++;
+        if (current == rowIndex)
+        {
+            if (!ParseCsvLine(line, fields))
+            {
+                printf("Failed to parse row %d\n", rowIndex);
+                return 1;
+            }
+            found = true;
+            break;
+        }
+    }
+
+    if (!found)
+    {
+        printf("Row %d not found in %s\n", rowIndex, csvPath.c_str());
+        return 1;
+    }
+
+    const int expected = kMrpnnPC * 3 + 1 + 1 + 3 + 3 + 1 + 3 + 3 + 3 + 1;
+    if ((int)fields.size() < expected)
+    {
+        printf("Row %d has %d fields, expected %d\n", rowIndex, (int)fields.size(), expected);
+        return 1;
+    }
+
+    MRPNNInputRecord rec = {};
+    float3 gt = { 0.0f, 0.0f, 0.0f };
+    int idx = 0;
+    float tmp = 0.0f;
+
+    for (int i = 0; i < kMrpnnPC; i++)
+    {
+        if (!ParseFloatField(fields[idx++], tmp)) return 1;
+        rec.X_Val[i] = tmp;
+    }
+    for (int i = 0; i < kMrpnnPC; i++)
+    {
+        if (!ParseFloatField(fields[idx++], tmp)) return 1;
+        rec.X_Val_Sub[i] = tmp;
+    }
+    for (int i = 0; i < kMrpnnPC; i++)
+    {
+        if (!ParseFloatField(fields[idx++], tmp)) return 1;
+        rec.X_Val_Hg[i] = tmp;
+    }
+
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.g = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.gamma = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.scatter[0] = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.scatter[1] = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.scatter[2] = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    gt.x = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    gt.y = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    gt.z = tmp;
+
+    std::string volumeName = fields[idx++];
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.pos.x = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.pos.y = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.pos.z = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.viewDir.x = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.viewDir.y = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.viewDir.z = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.lightDir.x = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.lightDir.y = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.lightDir.z = tmp;
+    if (!ParseFloatField(fields[idx++], tmp)) return 1;
+    rec.alpha = tmp;
+    rec.active = 1;
+
+    std::string root = volumeRoot;
+    if (!root.empty())
+    {
+        char last = root.back();
+        if (last != '/' && last != '\\')
+            root += "/";
+    }
+    VolumeRender v(root + volumeName);
+    v.UpdateHGLut(rec.g);
+    v.Update_TR(rec.lightDir, rec.alpha);
+
+    vector<MRPNNInputRecord> inputs(1, rec);
+    vector<float3> pred;
+    RenderFromMRPNNInputsGPU(inputs, float3{ 1.0f, 1.0f, 1.0f }, pred);
+
+    MRPSample sample = {};
+    sample.Position = rec.pos;
+    sample.ViewDir = rec.viewDir;
+    sample.LightDir = rec.lightDir;
+    sample.Alpha = rec.alpha;
+    sample.g = rec.g;
+    sample.active = 1;
+
+    vector<MRPSample> samples(1, sample);
+    vector<float3> pt;
+    RenderPTSamplesGPU(samples, float3{ 1.0f, 1.0f, 1.0f }, float3{ rec.scatter[0], rec.scatter[1], rec.scatter[2] }, 512, 1024, pt, 0);
+
+    vector<float3> direct;
+    RenderMRPNNDirectGPU(samples, float3{ 1.0f, 1.0f, 1.0f }, float3{ rec.scatter[0], rec.scatter[1], rec.scatter[2] }, direct, 0);
+
+    float3 pred_val = pred.empty() ? float3{ 0.0f, 0.0f, 0.0f } : pred[0];
+    float3 pt_val = pt.empty() ? float3{ 0.0f, 0.0f, 0.0f } : pt[0];
+    float3 direct_val = direct.empty() ? float3{ 0.0f, 0.0f, 0.0f } : direct[0];
+
+    auto abs3 = [](float3 v) {
+        return float3{ fabsf(v.x), fabsf(v.y), fabsf(v.z) };
+        };
+    float3 diff_pred = abs3(pred_val - gt);
+    float3 diff_direct = abs3(direct_val - gt);
+    float3 diff_pt = abs3(pt_val - gt);
+
+    printf("Row %d volume=%s\n", rowIndex, volumeName.c_str());
+    printf("GT(stored)            = %.6f %.6f %.6f\n", gt.x, gt.y, gt.z);
+    printf("PT(recomputed)        = %.6f %.6f %.6f\n", pt_val.x, pt_val.y, pt_val.z);
+    printf("PT diff               = %.6f %.6f %.6f\n", diff_pt.x, diff_pt.y, diff_pt.z);
+    printf("MRPNN(from_features)  = %.6f %.6f %.6f\n", pred_val.x, pred_val.y, pred_val.z);
+    printf("MRPNN diff            = %.6f %.6f %.6f\n", diff_pred.x, diff_pred.y, diff_pred.z);
+    printf("MRPNN(direct)         = %.6f %.6f %.6f\n", direct_val.x, direct_val.y, direct_val.z);
+    printf("MRPNN(direct) diff    = %.6f %.6f %.6f\n", diff_direct.x, diff_direct.y, diff_direct.z);
+
+    return 0;
+}
+
 static int GenerateMRPNNInputDataset()
 {
     std::string DataPath = "./TrainData/";
@@ -955,6 +1328,89 @@ static int GenerateMRPNNInputDataset()
     return 0;
 }
 
+static int GenerateMRPNNInputDataset_PT(int countAll, const std::string& dataPath)
+{
+    std::string DataName = "MRPNN_Input_PT_" + std::to_string(countAll) + ".csv";
+    std::string RelativePath = "./TestCase/";
+    vector<std::string> DataList;
+    DataList.push_back("CLOUD0");
+    //DataList.push_back("CLOUD1");
+    //DataList.push_back("MODEL0");
+    //DataList.push_back("MODEL1");
+    vector<float> DensityMin;
+    DensityMin.push_back(0.5f);
+    DensityMin.push_back(0.5f);
+    DensityMin.push_back(1.0f);
+    DensityMin.push_back(0.5f);
+    vector<float> DensityMax;
+    DensityMax.push_back(6.0f);
+    DensityMax.push_back(12.0f);
+    DensityMax.push_back(40.0f);
+    DensityMax.push_back(6.0f);
+
+    const int MiniLoopCount = 1;
+    int CountPer = countAll / DataList.size() / MiniLoopCount;
+
+    float3 lightDir = normalize(float3{ 1.0f, 1.0f, 1.0f });
+    float g = 0.857f;
+    float3 scatterrate = { 1.0f, 1.0f, 1.0f };
+    float3 lightColor = { 1.0f, 1.0f, 1.0f };
+
+    std::string outDir = dataPath;
+    if (!outDir.empty())
+    {
+        char last = outDir.back();
+        if (last != '/' && last != '\\')
+            outDir += "/";
+    }
+    std::ofstream outfile(outDir + DataName);
+    outfile << "# " << countAll << " x MRPNNInput (X_Val[192], X_Val_Sub[192], X_Val_Hg[192], g, gamma, scatterRGB, PT_RadianceRGB, VolumeName, PosXYZ, ViewDirXYZ, LightDirXYZ, Alpha)" << std::endl;
+
+    for (int l = 0; l < MiniLoopCount; l++)
+    {
+        for (int i = 0; i < DataList.size(); i++)
+        {
+            std::string CurrentData = DataList[i];
+            float CurrentDensityMin = DensityMin[i];
+            float CurrentDensityMax = DensityMax[i];
+            float alpha = 0.5f * (CurrentDensityMin + CurrentDensityMax);
+
+            VolumeRender v(RelativePath + CurrentData);
+            v.UpdateHGLut(g);
+            v.Update_TR(lightDir, alpha);
+
+            vector<SamplePoint> Samples;
+            GetDesiredCountSample_MRPNN(v, Samples, CountPer, alpha, g, lightDir);
+
+            vector<MRPSample> MRPSamples;
+
+            for (int s = 0; s < Samples.size(); s++)
+            {
+                SamplePoint CurrentSample = Samples[s];
+                MRPSample ms;
+                ms.Position = CurrentSample.Position;
+                ms.ViewDir = CurrentSample.ViewDir;
+                ms.LightDir = CurrentSample.LightDir;
+                ms.Alpha = CurrentSample.Alpha;
+                ms.g = CurrentSample.g;
+                ms.active = 1;
+                MRPSamples.push_back(ms);
+            }
+
+            vector<float3> CurrentRadiances;
+            RenderPTSamplesGPU(MRPSamples, lightColor, scatterrate, 512, 1024, CurrentRadiances);
+
+            vector<MRPNNInputRecord> Inputs;
+            BuildMRPNNInputsGPU(MRPSamples, scatterrate, Inputs);
+
+            WriteMRPNNDatasetCsvWithRaw(outfile, Inputs, CurrentRadiances, CurrentData);
+        }
+    }
+
+    outfile.close();
+    return 0;
+}
+
 // Validation mode: generate MRPNN inputs for a single volume + view and render from those inputs.
 static int GenerateMRPNNValidationView()
 {
@@ -1007,6 +1463,40 @@ int main(int argc, char** argv)
             return GenerateMRPNNInputDataset();
         }
         */
+        if (arg == "--mrpnn-train-pt")
+        {
+            if (i + 2 >= argc)
+            {
+                printf("Usage: %s --mrpnn-train-pt <CountAll> <DataPath>\n", argv[0]);
+                return 1;
+            }
+            int countAll = atoi(argv[i + 1]);
+            std::string dataPath = argv[i + 2];
+            if (countAll <= 0)
+            {
+                printf("Invalid CountAll: %d\n", countAll);
+                return 1;
+            }
+            return GenerateMRPNNInputDataset_PT(countAll, dataPath);
+        }
+        if (arg == "--mrpnn-validate-row")
+        {
+            if (i + 2 >= argc)
+            {
+                printf("Usage: %s --mrpnn-validate-row <CsvPath> <RowIndex> [VolumeRoot]\n", argv[0]);
+                return 1;
+            }
+            std::string csvPath = argv[i + 1];
+            int rowIndex = atoi(argv[i + 2]);
+            std::string volumeRoot = "./TestCase/";
+            if (i + 3 < argc)
+            {
+                std::string maybeRoot = argv[i + 3];
+                if (!maybeRoot.empty() && maybeRoot[0] != '-')
+                    volumeRoot = maybeRoot;
+            }
+            return ValidateMRPNNTrainRow(csvPath, rowIndex, volumeRoot);
+        }
         if (arg == "--mrpnn-validate")
         {
             return GenerateMRPNNValidationView();
