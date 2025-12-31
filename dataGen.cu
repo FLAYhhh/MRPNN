@@ -10,6 +10,135 @@
 #include "renderResources.cuh"
 #include "radiancePredict.cuh"
 
+// SkyBox is defined in render.cuh; declare here for device-side fallback.
+__device__ float3 SkyBox(float3 dir);
+
+// Device globals defined in render.cuh (declare here to reuse in validation kernels).
+extern __device__ int randNum;
+extern __device__ float maxDensity;
+extern __device__ float tr_scale;
+
+__device__ int HashLocal(int a)
+{
+    a = (a ^ 61) ^ (a >> 16);
+    a = a + (a << 3);
+    a = a ^ (a >> 4);
+    a = a * 0x27d4eb2d;
+    a = a ^ (a >> 15);
+    return a;
+}
+
+__device__ void InitRandLocal(curandState* seed)
+{
+    int threadId_2D = threadIdx.x + threadIdx.y * blockDim.x;
+    int blockId_2D = blockIdx.x + blockIdx.y * gridDim.x;
+    int i = threadId_2D + (blockDim.x * blockDim.y) * blockId_2D;
+    curand_init(randNum + HashLocal(i), 0, 0, seed);
+}
+
+__device__ float RandLocal(curandState* seed)
+{
+    return curand_uniform(seed);
+}
+
+__device__ float DensityLocal(float3 pos)
+{
+    float3 uv = pos + 0.5f;
+    return tex3D<float>(_DensityVolume, uv.z, uv.y, uv.x);
+}
+
+__device__ float TrLocal(curandState* seed, float3 pos, float3 dir, float dis, float alpha = 1.0f)
+{
+    float SMax = maxDensity * alpha;
+    float tr = 1.0f;
+    float t = 0.0f;
+    int loop_num = 0;
+    while (loop_num++ < 10000 && tr > 0.5f)
+    {
+        float rk = RandLocal(seed);
+        t -= logf(1.0f - rk) / SMax * tr_scale;
+        if (t > dis)
+            break;
+
+        float density = DensityLocal(pos + (dir * t));
+        float S = density * alpha;
+        tr *= 1.0f - max(0.0f, S / SMax);
+        if (density < 0.0f)
+            t -= density;
+    }
+    while (loop_num++ < 10000 && tr > 0.001f)
+    {
+        float rk = RandLocal(seed);
+        t -= logf(1.0f - rk) / SMax * tr_scale;
+        if (t > dis)
+            break;
+
+        float density = DensityLocal(pos + (dir * t));
+        float S = density * alpha;
+        if (RandLocal(seed) < max(0.0f, S / SMax))
+        {
+            tr = 0.0f;
+            break;
+        }
+        if (density < 0.0f)
+            t -= density;
+    }
+    return tr;
+}
+
+__device__ bool DeterminateNextVertexLocal(curandState* seed, float alpha, float g, float3 pos, float3 dir, float dis, float3* nextPos, float3* nextDir)
+{
+    float SMax = maxDensity * alpha;
+    float t = 0.0f;
+    int loop_num = 0;
+    while (loop_num++ < 10000)
+    {
+        float rk = RandLocal(seed);
+        t -= logf(1.0f - rk) / SMax;
+
+        if (t > dis)
+        {
+            *nextPos = { 0, 0, 0 };
+            *nextDir = { 0, 0, 0 };
+            return false;
+        }
+        rk = RandLocal(seed);
+        float density = DensityLocal(pos + (dir * t));
+        float S = density * alpha;
+        if (S / SMax > rk)
+            break;
+        if (density < 0.0f)
+            t -= density;
+    }
+
+    *nextDir = SampleHenyeyGreenstein(RandLocal(seed), RandLocal(seed), dir, g);
+    *nextPos = (dir * t) + pos;
+    return true;
+}
+
+__device__ float4 GetSamplePointLocal(curandState* seed, float3 ori, float3 dir, float alpha = 1.0f)
+{
+    dir = normalize(dir);
+    float3 res = { 0, 0, 0 };
+    float t = 0.0f;
+    float dis = RayBoxOffset(ori, dir);
+    if (dis < 0.0f)
+        return make_float4(res, t);
+
+    float3 samplePosition = ori + dir * dis;
+    float3 rayDirection = dir;
+
+    float max_dis = RayBoxDistance(samplePosition, dir);
+    float3 p0, p1;
+    bool in_volume = DeterminateNextVertexLocal(seed, alpha, 0.0f, samplePosition, rayDirection, max_dis, &p0, &p1);
+    if (in_volume)
+    {
+        res = p0;
+        t = 1.0f;
+    }
+    return make_float4(res, t);
+}
+
 float hash1()
 {
     return static_cast <float> (rand()) / static_cast <float> (RAND_MAX);
@@ -311,6 +440,56 @@ __device__ float3x3 GetMatrixFromNormal_MRPNN(curandState* seed, float3 v1)
     return float3x3(v1, v2, v3);
 }
 
+// Build MRPNN feature triples using the same offsets and HG LUT logic as RadiancePredict.
+__device__ void BuildMRPNNFeaturesFromBasis(float3 pos, float3 lightDir, float3 XMain, float3 YMain, float3 ZMain,
+    float3 LXMain, float3 LYMain, float3 LZMain, float alpha, float g,
+    float* X_Val, float* X_Val_Sub, float* X_Val_Hg)
+{
+    int randIndex = 0;
+    for (int i = 0; i < kMrpnnPC; i++)
+    {
+        Offset_Layer_ CurrentOffsetInfo = GetSamples23_(i);
+        CurrentOffsetInfo.Layer += 0.1f;
+        float3 CurrentOffsetPos;
+        if (CurrentOffsetInfo.type >= 4)
+        {
+            CurrentOffsetPos = pos + SphereRandom3(randIndex, CurrentOffsetInfo.Offset, XMain, YMain, ZMain, g);
+            randIndex++;
+        }
+        else
+        {
+            CurrentOffsetPos = pos + lightDir * CurrentOffsetInfo.Offset;
+        }
+
+        X_Val[i] = logf(1.0f + alpha * MipDensityDynamic((int)CurrentOffsetInfo.Layer, CurrentOffsetPos) / 64.0f);
+
+        if (CurrentOffsetInfo.localindex == 0)
+        {
+            float3 MsDir = XMain;
+            X_Val_Hg[i] = logf(HenyeyGreenstein(dot(MsDir, lightDir), g) + 1.0f);
+        }
+        else
+        {
+            float3 MsDir = normalize(CurrentOffsetPos - pos);
+            float Radius = float(1 << (int)CurrentOffsetInfo.Layer) / 256.0f;
+            float Angle = atan(0.5f * Radius / CurrentOffsetInfo.Offset);
+            float cos = dot(XMain, MsDir);
+            float cos2 = dot(LXMain, MsDir);
+            float u = cos * 0.5f + 0.5f;
+            float u2 = cos2 * 0.5f + 0.5f;
+            float v = Angle / (3.1415926535f * 60.0f / 180.0f);
+            float HG0 = tex2D<float>(_HGLut, u, v);
+            float HG1 = tex2D<float>(_HGLut, u2, v);
+            X_Val_Hg[i] = logf(HG0 * HG1 + 1.0f);
+        }
+
+        int tr_mip = (int)CurrentOffsetInfo.Layer - 1;
+        if (tr_mip < 0)
+            tr_mip = 0;
+        X_Val_Sub[i] = ShadowTerm_TRTex(CurrentOffsetPos, LXMain, XMain, float3{ 1.0f,1.0f,1.0f }, g, tr_mip).x;
+    }
+}
+
 // GPU kernel: build MRPNN inputs aligned with RadiancePredict.
 // Summary: For each sample, generate the same feature triple (X_Val/X_Val_Sub/X_Val_Hg)
 //          that RadiancePredict consumes, using identical offsets, HG LUT lookup, and TR terms.
@@ -402,7 +581,7 @@ __global__ void BuildMRPNNInputKernel(const MRPSample* samples, int count, float
         {
             float3 MsDir = normalize(CurrentOffsetPos - s.Position);
             float Radius = float(1 << (int)CurrentOffsetInfo.Layer) / 256.0f;
-            float Angle = atanf(0.5f * Radius / CurrentOffsetInfo.Offset);
+            float Angle = atan(0.5f * Radius / CurrentOffsetInfo.Offset);
             float cos = dot(XMain, MsDir);
             float cos2 = dot(LXMain, MsDir);
             float u = cos * 0.5f + 0.5f;
@@ -474,6 +653,107 @@ static void BuildMRPNNInputsGPU(const vector<MRPSample>& samples, float3 scatter
     cudaFree(d_out);
 }
 
+// Validation render: match NNPredict sampling/basis and compare MRPNN vs from-features.
+__global__ void RenderMRPNNValidationKernel(int2 size, float3 ori, float3 up, float3 right, float3 lightDir, float3 lightColor,
+    float alpha, float g, float3 scatterrate, float3* out_mrpnn, float3* out_from_features)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int j = blockIdx.y * blockDim.y + threadIdx.y;
+    if (i >= size.x || j >= size.y)
+        return;
+
+    int idx = i * size.x + j;
+
+    curandState seed_jitter;
+    InitRandLocal(&seed_jitter);
+    float u = 1.0f - (j + RandLocal(&seed_jitter)) / size.x;
+    float v = (i + RandLocal(&seed_jitter)) / size.y;
+
+    float3 forward = normalize(-ori);
+    float3 dir = forward + (right * (u * 2.0f - 1.0f)) + (up * (v * 2.0f - 1.0f));
+    dir = normalize(dir);
+
+    curandState seed;
+    InitRandLocal(&seed);
+    float4 spoint = GetSamplePointLocal(&seed, ori, dir, alpha);
+    if (spoint.w <= 0.0f)
+    {
+        float3 sky = SkyBox(dir);
+        out_mrpnn[idx] = sky;
+        out_from_features[idx] = sky;
+        return;
+    }
+
+    float3 pos = make_float3(spoint);
+    float3 lightDirN = normalize(lightDir);
+
+    float3x3 mainBasis = GetMatrixFromNormal_MRPNN(&seed, dir);
+    float3x3 lightBasis = GetMatrixFromNormal_MRPNN(&seed, lightDirN);
+
+    float3 XMain = mainBasis.x;
+    float3 YMain = mainBasis.y;
+    float3 ZMain = mainBasis.z;
+    float3 LXMain = lightBasis.x;
+    float3 LYMain = lightBasis.y;
+    float3 LZMain = lightBasis.z;
+
+    float X_Val[kMrpnnPC];
+    float X_Val_Sub[kMrpnnPC];
+    float X_Val_Hg[kMrpnnPC];
+    BuildMRPNNFeaturesFromBasis(pos, lightDirN, XMain, YMain, ZMain, LXMain, LYMain, LZMain, alpha, g, X_Val, X_Val_Sub, X_Val_Hg);
+
+    float cosGamma = dot(XMain, LXMain);
+    cosGamma = fminf(fmaxf(cosGamma, -1.0f), 1.0f);
+    float gamma = acosf(cosGamma);
+
+    float3 scatter_input = scatterrate / 1.001f;
+    curandState seed_mrpnn = seed;
+    float3 pred_mrpnn = RadiancePredict(&seed_mrpnn, true, pos, lightDirN, XMain, YMain, ZMain, LXMain, LYMain, LZMain, alpha, g, scatter_input);
+    float3 pred_from_features = RadiancePredict_FromFeatures(X_Val, X_Val_Sub, X_Val_Hg, g, gamma, scatter_input);
+
+    float dis = RayBoxDistance(pos, LXMain);
+    float phase = HenyeyGreenstein(dot(XMain, LXMain), g);
+
+    curandState seed_tr_mrpnn = seed_mrpnn;
+    curandState seed_tr_feat = seed_mrpnn;
+    float tr_mrpnn = TrLocal(&seed_tr_mrpnn, pos, LXMain, dis, alpha);
+    float tr_feat = TrLocal(&seed_tr_feat, pos, LXMain, dis, alpha);
+
+    pred_mrpnn = pred_mrpnn + tr_mrpnn * phase;
+    pred_from_features = pred_from_features + tr_feat * phase;
+
+    out_mrpnn[idx] = pred_mrpnn * lightColor * scatterrate;
+    out_from_features[idx] = pred_from_features * lightColor * scatterrate;
+}
+
+static void RenderMRPNNValidationGPU(int2 size, float3 ori, float3 up, float3 right, float3 lightDir, float3 lightColor,
+    float alpha, float g, float3 scatterrate, vector<float3>& out_mrpnn, vector<float3>& out_from_features)
+{
+    int count = size.x * size.y;
+    out_mrpnn.clear();
+    out_from_features.clear();
+    if (count <= 0)
+        return;
+
+    float3* d_mrpnn = nullptr;
+    float3* d_from_features = nullptr;
+    cudaMalloc(&d_mrpnn, sizeof(float3) * count);
+    cudaMalloc(&d_from_features, sizeof(float3) * count);
+
+    dim3 block(8, 4);
+    dim3 grid((size.x + block.x - 1) / block.x, (size.y + block.y - 1) / block.y);
+    RenderMRPNNValidationKernel<<<grid, block>>>(size, ori, up, right, lightDir, lightColor, alpha, g, scatterrate, d_mrpnn, d_from_features);
+    cudaDeviceSynchronize();
+
+    out_mrpnn.resize(count);
+    out_from_features.resize(count);
+    cudaMemcpy(out_mrpnn.data(), d_mrpnn, sizeof(float3) * count, cudaMemcpyDeviceToHost);
+    cudaMemcpy(out_from_features.data(), d_from_features, sizeof(float3) * count, cudaMemcpyDeviceToHost);
+
+    cudaFree(d_mrpnn);
+    cudaFree(d_from_features);
+}
+
 // CPU-side single-scatter sample along a ray (mirrors GetSamplePoint logic).
 static bool GetSamplePointCPU(VolumeRender& volume, float3 ori, float3 dir, float alpha, float g, float3* outPos)
 {
@@ -504,7 +784,7 @@ __global__ void RenderFromMRPNNInputsKernel(const MRPNNInputRecord* inputs, int 
     const MRPNNInputRecord* rec = &inputs[idx];
     if (!rec->active)
     {
-        output[idx] = float3{ 0.0f, 0.0f, 0.0f };
+        output[idx] = SkyBox(rec->viewDir);
         return;
     }
 
@@ -682,7 +962,7 @@ static int GenerateMRPNNValidationView()
     std::string CurrentData = "CLOUD0";
     std::string OutPrefix = "./MRPNN_validate";
 
-    int2 size = { 256, 256 };
+    int2 size = { 512, 512 };
     float3 ori = { 0.75f, 0.75f, 0.75f };
     float3 forward = normalize(-ori);
     float3 world_up = { 0.0f, 1.0f, 0.0f };
@@ -700,40 +980,18 @@ static int GenerateMRPNNValidationView()
     v.UpdateHGLut(g);
     v.Update_TR(lightDir, alpha);
 
-    vector<MRPSample> samples;
-    samples.resize(size.x * size.y);
-    for (int i = 0; i < size.x; i++)
-    {
-        for (int j = 0; j < size.y; j++)
-        {
-            float u = 1.0f - (j + 0.5f) / size.x;
-            float v_uv = (i + 0.5f) / size.y;
-            float3 dir = forward + (right * (u * 2.0f - 1.0f)) + (up * (v_uv * 2.0f - 1.0f));
-            dir = normalize(dir);
+    int rand_seed = 0;
+    cudaMemcpyToSymbol(randNum, &rand_seed, sizeof(int), 0, cudaMemcpyHostToDevice);
 
-            float3 pos = { 0.0f, 0.0f, 0.0f };
-            bool active = GetSamplePointCPU(v, ori, dir, alpha, g, &pos);
+    vector<float3> mrpnn;
+    vector<float3> from_features;
+    RenderMRPNNValidationGPU(size, ori, up, right, lightDir, lightColor, alpha, g, scatterrate, mrpnn, from_features);
+    SaveFloat3Bmp(OutPrefix + "_mrpnn", mrpnn, size, 1.0f);
+    SaveFloat3Bmp(OutPrefix + "_from_features", from_features, size, 1.0f);
 
-            MRPSample ms;
-            ms.Position = pos;
-            ms.ViewDir = dir;
-            ms.LightDir = lightDir;
-            ms.Alpha = alpha;
-            ms.g = g;
-            ms.active = active ? 1 : 0;
-            samples[i * size.x + j] = ms;
-        }
-    }
+    vector<float3> pt = v.Render(size, ori, up, right, lightDir, VolumeRender::RenderType::PT, g, alpha, lightColor, 64, 1);
+    SaveFloat3Bmp(OutPrefix + "_pt", pt, size, 1.0f);
 
-    vector<MRPNNInputRecord> inputs;
-    BuildMRPNNInputsGPU(samples, scatterrate, inputs);
-
-    vector<float3> pred;
-    RenderFromMRPNNInputsGPU(inputs, lightColor, pred);
-    SaveFloat3Bmp(OutPrefix + "_from_features", pred, size, 1.0f);
-
-    vector<float3> baseline = v.Render(size, ori, up, right, lightDir, VolumeRender::RenderType::MRPNN, g, alpha, lightColor, 1, 1);
-    SaveFloat3Bmp(OutPrefix + "_mrpnn", baseline, size, 1.0f);
 
     return 0;
 }
