@@ -12,6 +12,6 @@ __forceinline__ __device__ unsigned __lane_id() {
 }
 
 __device__ float3 RadiancePredict(curandState* seed, bool active, float3 pos, float3 LightDir, float3 XMain, float3 YMain, float3 ZMain, float3 LXMain, float3 LYMain, float3 LZMain, float alpha, float g, float3 scatterrate);
-
+__device__ float3 RadiancePredict_FromFeatures(const float* InX, const float* InSub, const float* InHg, float g, float gamma, float3 scatterrate);
 
 __device__ float3 RadiancePredict_RPNN(curandState* seed, bool active, float3 pos, float3 LightDir, float3 XMain, float3 YMain, float3 ZMain, float3 LXMain, float3 LYMain, float3 LZMain, float alpha, float g, float3 scatterrate);

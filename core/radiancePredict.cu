@@ -472,6 +472,7 @@ __device__ float3 RadiancePredict(curandState* seed, bool active, float3 pos, fl
     LinearReLU(X_ValA, X_ValB, 16, 1, 0, 0, LX12W, LX12B);\
     P = X_ValB[0]; }\
 
+
     float X, Y, Z;
     SC(x, X);
 
@@ -485,6 +486,104 @@ __device__ float3 RadiancePredict(curandState* seed, bool active, float3 pos, fl
     return max((exp(float3{ X,Y,Z })) - 1.0, float3{ 0 }) * srp;
 }
 
+__device__ float3 RadiancePredict_FromFeatures(const float* InX, const float* InSub, const float* InHg, float g, float gamma, float3 scatterrate)
+{
+    const int PC = 192;
+    const int DI = 160;
+    const int POOL = 36;
+    const int P_DI = 24;
+
+    float X_Val[PC];
+    float X_Val_Sub[PC];
+    float X_Val_Hg[PC];
+    for (int i = 0; i < PC; i++)
+    {
+        X_Val[i] = InX[i];
+        X_Val_Sub[i] = InSub[i];
+        X_Val_Hg[i] = InHg[i];
+    }
+
+    float X_ValA[160];
+    float X_ValB[160];
+    float X_ValC[160];
+    float X_ValA2[160];
+    float X_ValB2[160];
+    float X_ValC2[160];
+    float AvgPool[75];//Global
+    float AvgWeight[16];//Local
+    float AvgWeightPool[6];//Local
+    float TempAvgPool[8];
+    float Comb[128];
+
+    float scbasex[1];
+    float scbasey[1];
+    float scbasez[1];
+    TempAvgPool[6] = g;
+    TempAvgPool[7] = gamma;
+    float3 srp = pow(scatterrate, 4.0f);
+    scbasex[0] = srp.x;
+    scbasey[0] = srp.y;
+    scbasez[0] = srp.z;
+    AvgPool[POOL + POOL] = g;
+    AvgPool[POOL + POOL + 1] = gamma;
+    __syncwarp();
+    // run NN
+    SE(0, 0, 8, 0, LSE01W, LSE02W, L01, L_Tr01, L_Hg01)
+        ADD3(0, 0, 8)
+        //
+        SERES(0, 8, 8, 8, 3, LSE11W, LSE12W, L11, L_Tr11, L_Hg11)
+        REP3(0, 8, 8)
+        //
+        SERES(0, 16, 16, 16, 6, LSE21W, LSE22W, L21, L_Tr21, L_Hg21)
+        ADD3(16, 16, 16)
+        //
+        SERES(16, 32, 32, 16, 9, LSE31W, LSE32W, L31, L_Tr31, L_Hg31)
+        ADD3(32, 32, 16)
+        //
+        SERES(32, 48, 48, 16, 12, LSE41W, LSE42W, L41, L_Tr41, L_Hg41)
+        REP3(32, 48, 16)
+        //
+        SERES(32, 64, 64, 32, 15, LSE51W, LSE52W, L51, L_Tr51, L_Hg51)
+        ADD3(64, 64, 32)
+        //
+        SERES(64, 96, 96, 32, 18, LSE61W, LSE62W, L61, L_Tr61, L_Hg61)
+        ADD3(96, 96, 32)
+        //Additional
+        SERES(96, 128, 128, 32, 21, LSE71W, LSE72W, L71, L_Tr71, L_Hg71)
+        ADD3(128, 128, 32)
+        LinearReLU_SFL<32>(X_ValA2, Comb, L81W, L81B, 128, 0);//Last layer
+    LinearReLU_SFL<32>(X_ValB2, Comb, L_Tr81W, L_Tr81B, 128, 32);
+    LinearReLU_SFL<32>(X_ValC2, Comb, L_Hg81W, L_Hg81B, 128, 64);
+    //
+    //di
+    SE(DI + 0, 0, 8, P_DI + 0, LDSE01W, LDSE02W, LD01, LD_Tr01, LD_Hg01)
+        ADD3(DI + 0, 0, 8)
+        //di1
+        SERES(0, DI + 8, 8, 8, P_DI + 3, LDSE11W, LDSE12W, LD11, LD_Tr11, LD_Hg11)
+        ADD3(DI + 8, 8, 8)
+        //di2
+        SERES(8, DI + 16, 16, 8, P_DI + 6, LDSE21W, LDSE22W, LD21, LD_Tr21, LD_Hg21)
+        ADD3(DI + 16, 16, 8)
+        //di3
+        SERES(16, DI + 24, 24, 8, P_DI + 9, LDSE31W, LDSE32W, LD31, LD_Tr31, LD_Hg31)
+        ADD3(DI + 24, 24, 8)
+        LinearReLU_SFL<8>(X_ValA2, Comb, LD41W, LD41B, 24, 96);//Last layer.parse in 0~8
+    LinearReLU_SFL<8>(X_ValB2, Comb, LD_Tr41W, LD_Tr41B, 24, 104);
+    LinearReLU_SFL<8>(X_ValC2, Comb, LD_Hg41W, LD_Hg41B, 24, 112);
+    //
+
+    float X, Y, Z;
+    SC(x, X);
+
+    if (scatterrate.y == scatterrate.x) Y = X;
+    else SC(y, Y);
+
+    if (scatterrate.z == scatterrate.x) Z = X;
+    else if (scatterrate.z == scatterrate.y) Z = Y;
+    else  SC(z, Z);
+
+    return max((exp(float3{ X,Y,Z })) - 1.0, float3{ 0 }) * srp;
+}
 
 
 #ifdef CRPNN
